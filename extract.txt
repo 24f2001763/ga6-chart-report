@@ -1,0 +1,96 @@
+How report.json is produced
+===========================
+
+Done by an AI agent driving Chrome through DevTools. The steps are reproducible
+by hand or by any agent with a browser.
+
+1. Open the assignment page while the chart window is open and follow
+   "Open your chart". The page ("Revenue observatory") shows the assignment ID
+   in the line "Assignment ID: ...".
+
+2. The chart page embeds its data in an inline script:
+       const {type,points} = {"type":"line","points":[{"label":"D01","bucket":11,"image":"data:image/png;base64,..."}, ...]}
+   Each point has a date code (label), a coarse bucket used only to draw the
+   point, and a small PNG that shows the exact revenue in digits. The exact
+   value is not present as text, so it is read from the image. (Selecting or
+   hovering a point, or pressing a date button, shows the same image in the
+   tooltip.)
+
+3. Paste the script below into the DevTools console of the chart page. For
+   every point it
+     - splits the image into glyphs at blank pixel columns,
+     - reduces each glyph to the 5x7 pixel font it is drawn in and looks it up,
+     - checks the result against the point's bucket (one bucket = 5,000
+       dollars, from the chart's own scale: 13 px per bucket, 65 px per 25k),
+   and prints {"assignment": ..., "values": {...}} plus a list of problems,
+   which must be empty.
+
+4. As an independent check, all images are also laid out enlarged
+   (image-rendering: pixelated) and read by eye; the two readings must agree.
+
+5. Save the printed object as report.json.
+
+Script (DevTools console of the chart page)
+-------------------------------------------
+
+async function extractReport(html) {
+  // 5x7 pixel font used by the value images (each font pixel is drawn as an NxN block)
+  const FONT = {
+    '.###./#...#/#..##/#.#.#/##..#/#...#/.###.': '0',
+    '.#./##./.#./.#./.#./.#./###': '1',
+    '.###./#...#/....#/...#./..#../.#.../#####': '2',
+    '####./....#/....#/.###./....#/....#/####.': '3',
+    '...#./..##./.#.#./#..#./#####/...#./...#.': '4',
+    '#####/#..../#..../####./....#/....#/####.': '5',
+    '.###./#..../#..../####./#...#/#...#/.###.': '6',
+    '#####/....#/...#./..#../.#.../.#.../.#...': '7',
+    '.###./#...#/#...#/.###./#...#/#...#/.###.': '8',
+    '.###./#...#/#...#/.####/....#/....#/.###.': '9',
+  };
+  const assignment = (html.match(/Assignment ID:\s*<code>([^<]+)</) || [])[1];
+  const key = 'const {type,points}=';
+  const start = html.indexOf(key) + key.length;
+  const { type, points } = JSON.parse(html.slice(start, html.indexOf('};', start) + 1));
+  const values = {}, problems = [];
+  for (const p of points) {
+    const im = new Image(); im.src = p.image; await im.decode();
+    const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight;
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(im, 0, 0);
+    const d = g.getImageData(0, 0, c.width, c.height).data;
+    const dark = (x, y) => d[(y * c.width + x) * 4] < 128;
+    // vertical extent of the digits
+    let top = c.height, bot = -1;
+    for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) if (dark(x, y)) { top = Math.min(top, y); bot = Math.max(bot, y); }
+    const n = (bot - top + 1) / 7;                      // size of one font pixel
+    // glyphs = runs of columns containing a dark pixel
+    const runs = []; let s = -1;
+    for (let x = 0; x <= c.width; x++) {
+      let any = false;
+      if (x < c.width) for (let y = top; y <= bot; y++) if (dark(x, y)) { any = true; break; }
+      if (any) { if (s < 0) s = x; } else if (s >= 0) { runs.push([s, x - 1]); s = -1; }
+    }
+    let text = '';
+    for (const [a, b] of runs) {
+      const rows = [];
+      for (let r = 0; r < 7; r++) {
+        let row = '';
+        for (let x = a + n / 2; x <= b; x += n) row += dark(Math.floor(x), Math.floor(top + r * n + n / 2)) ? '#' : '.';
+        rows.push(row);
+      }
+      const digit = FONT[rows.join('/')];
+      if (digit === undefined) problems.push(p.label + ': unknown glyph ' + rows.join('/'));
+      text += digit ?? '?';
+    }
+    if (!Number.isInteger(n) || !/^\d+$/.test(text)) problems.push(p.label + ': could not read "' + text + '" (font pixel ' + n + ')');
+    else {
+      values[p.label] = Number(text);
+      // the drawn point uses a coarse bucket of 5,000 dollars; it must agree with the digits
+      if (Math.round(values[p.label] / 5000) !== p.bucket) problems.push(p.label + ': ' + text + ' does not match bucket ' + p.bucket);
+    }
+  }
+  return { report: { assignment, values }, type, count: points.length, problems };
+}
+
+const result = await extractReport(document.documentElement.outerHTML);
+console.log(JSON.stringify(result.report, null, 2));
+console.log('problems:', result.problems);
